@@ -46,6 +46,7 @@ module, writes a production `env.js`, and deploys `_site/` to GitHub Pages
 
 - `SIFT_GMAIL_CLIENT_ID`, `SIFT_OUTLOOK_CLIENT_ID` (optional; empty shows the
   setup dialog)
-- `SIFT_ENV` and `SIFT_SHOW_SAMPLES` are set by the workflow; change them there.
+- `SIFT_ENV` (defaults to `prod`) and `SIFT_SHOW_SAMPLES` (defaults to true
+  only when `SIFT_ENV` is not `prod`)
 
 Register the Pages URL as the OAuth redirect URI: `https://foxchyatte.github.io/sift/`.
