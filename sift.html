@@ -126,6 +126,7 @@
 </head>
 <body class="h-full bg-bg font-sans text-base text-ink antialiased tabular-nums">
 <div id="root" class="h-full"></div>
+<script src="./env.js"></script>
 <script type="module" data-keep>
 import { createElement, Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { createRoot } from 'react-dom/client';
@@ -158,6 +159,16 @@ const IS_MAC = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent)
 const MOD_KEY = IS_MAC ? '⌘' : 'Ctrl';
 const IN_FRAME = (() => { try { return window.self !== window.top; } catch { return true; } })();
 const REDIRECT_URI = location.origin + location.pathname;
+/** Runtime config from env.js, which each deployment writes. A downloaded copy has no config and behaves like dev. */
+const ENV = (() => {
+  const config = window.SIFT_ENV ?? {};
+  const env = config.env ?? 'dev';
+  return {
+    env,
+    showSamples: config.showSamples ?? (env !== 'prod'),
+    clientId: { gmail: config.clientId?.gmail ?? '', outlook: config.clientId?.outlook ?? '' },
+  };
+})();
 
 const numberFormat = new Intl.NumberFormat();
 const fmt = {
@@ -439,7 +450,7 @@ async function sendOneClickUnsubscribe(url) {
 /* ── Gmail ──────────────────────────────────────────────────────────────── */
 
 const GOOGLE_SCOPES = 'https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/gmail.settings.basic';
-const GMAIL_SKIPPED_LABELS = new Set(['TRASH', 'SPAM', 'DRAFT', 'CHAT']);
+const GMAIL_SKIPPED_LABELS = new Set(['TRASH', 'DRAFT', 'CHAT']);
 const GMAIL_METADATA = 'format=metadata&' + ['From', 'To', 'Subject', 'List-Unsubscribe', 'List-Unsubscribe-Post'].map(h => `metadataHeaders=${h}`).join('&')
   + '&fields=id,labelIds,snippet,sizeEstimate,internalDate,payload/headers';
 const GMAIL_BATCH_SIZE = 40;   // Google advises staying under 50 requests per batch
@@ -501,7 +512,7 @@ class GmailProvider {
     return {
       id: raw.id, address: from.address, name: from.name, date: Number(raw.internalDate), size: raw.sizeEstimate ?? 0,
       subject: headers.subject ?? '', snippet: decodeEntities(raw.snippet ?? ''),
-      unread: labels.includes('UNREAD'), inInbox: labels.includes('INBOX'), starred: labels.includes('STARRED'),
+      unread: labels.includes('UNREAD'), inInbox: labels.includes('INBOX'), starred: labels.includes('STARRED'), spam: labels.includes('SPAM'),
       category: labels.find(l => l.startsWith('CATEGORY_')) ?? null,
       unsubscribe: parseUnsubscribe(headers['list-unsubscribe'], headers['list-unsubscribe-post']),
     };
@@ -546,13 +557,15 @@ class GmailProvider {
     return results;
   }
   listIds(query, pageToken, signal) {
-    const search = new URLSearchParams({ maxResults: '500', q: query, fields: 'messages(id),nextPageToken,resultSizeEstimate' });
+    // includeSpamTrash is the API-level switch; the query's in:anywhere also opts Spam into search results.
+    const search = new URLSearchParams({ maxResults: '500', q: query, includeSpamTrash: 'true', fields: 'messages(id),nextPageToken,resultSizeEstimate' });
     if (pageToken) search.set('pageToken', pageToken);
     return this.api.json(`messages?${search}`, { cost: 5, signal });
   }
   /** Newest first. Each page of ids is read before the next is listed, so mail appears within seconds. */
   async *scan({ since, cursor, skip, signal }) {
-    const query = [since ? `after:${Math.floor(since / 1000)}` : '', '-in:chats'].join(' ').trim();
+    // in:anywhere is what makes Spam visible; the other exclusions keep Trash, drafts and sent mail out.
+    const query = [since ? `after:${Math.floor(since / 1000)}` : '', 'in:anywhere', '-in:trash', '-in:drafts', '-in:sent', '-in:chats'].join(' ').trim();
     let { pending = [], pageToken = '', listed = 0, done = 0, estimate = null, listingDone = false } = cursor ?? {};
     while (pending.length || !listingDone) {
       if (!pending.length) {
@@ -719,7 +732,7 @@ class OutlookProvider {
   }
   normalize(m, emailed) {
     const { deleteditems, junkemail, drafts, sentitems, inbox } = this.folders;
-    if ([deleteditems, junkemail, drafts].includes(m.parentFolderId)) return null;
+    if ([deleteditems, drafts].includes(m.parentFolderId)) return null;
     if (m.parentFolderId === sentitems) { m.toRecipients?.forEach(r => r.emailAddress?.address && emailed.add(r.emailAddress.address.toLowerCase())); return null; }
     const from = m.from?.emailAddress;
     const address = from?.address?.toLowerCase();
@@ -730,7 +743,7 @@ class OutlookProvider {
       id: m.id, folder: m.parentFolderId, address, name: from.name && from.name.toLowerCase() !== address ? from.name : '',
       date: Date.parse(m.receivedDateTime), size: Number(m.singleValueExtendedProperties?.[0]?.value) || 40_000,
       subject: m.subject ?? '', snippet: m.bodyPreview ?? '', unread: !m.isRead, inInbox: m.parentFolderId === inbox,
-      starred: m.flag?.flagStatus === 'flagged', category: null,
+      starred: m.flag?.flagStatus === 'flagged', spam: m.parentFolderId === junkemail, category: null,
       unsubscribe: m.unsubscribeEnabled || web || mailto ? { web, mailto, oneClick: null, viaGraph: !!m.unsubscribeEnabled } : null,
     };
   }
@@ -866,6 +879,8 @@ const SAMPLE_SENDERS = {
     ['Dashcart', 'orders@dashcart.com', 'receipt', 7, .3, 110, 'oc', 34, 0],
     ['Dashcart', 'offers@dashcart.com', 'promo', 16, .01, 130, 'oc', 34, 0],
     ['Survey Hub', 'surveys@surveyhub.io', 'promo', 6, 0, 40, 'oc', 34, 0],
+    ['Prize Central', 'winner@prize-central.example', 'promo', 6, 0, 60, '', 20, 0, { spam: true }],
+    ['Account Alert', 'security@account-alert.example', 'notification', 4, 0, 40, '', 12, 0, { spam: true }],
     ['Priya Raman', 'priya.raman@gmail.com', 'person', 3, .97, 60, '', 34, 0, { emailed: true, attachment: [.12, 1.5, 6], starred: .06 }],
     ['Tom Okafor', 'tom@okafor.family', 'person', 2, .96, 50, '', 34, 0, { emailed: true, attachment: [.1, 1, 4] }],
     ['Robert Hale', 'rhale52@gmail.com', 'person', 4, .99, 80, '', 34, 0, { emailed: true, attachment: [.35, 3, 9.5], starred: .08 }],
@@ -886,6 +901,7 @@ const SAMPLE_SENDERS = {
     ['Vendorly', 'sales@vendorly.com', 'promo', 14, 0, 110, 'l', 20, 0],
     ['Webinar Hub', 'events@webinarhub.com', 'promo', 16, .01, 120, 'oc', 34, 0],
     ['SaaS Roundup', 'roundup@saasround.up', 'newsletter', 8, .02, 70, 'oc', 34, 6],
+    ['Quick Cash', 'offers@quickcash.example', 'promo', 5, 0, 50, '', 18, 0, { spam: true }],
   ],
 };
 const SAMPLE_SUBJECTS = {
@@ -929,7 +945,7 @@ function generateSampleMailbox(box) {
   const today = new Date(), messages = [], emailed = new Set();
   let counter = 1200;
   for (const [name, address, kind, perMonth, readRate, kb, unsub, from, to, extra = {}] of SAMPLE_SENDERS[box]) {
-    const domain = address.split('@')[1];
+    const domain = address.split('@')[1], spam = !!extra.spam;
     if (extra.emailed) emailed.add(address);
     const unsubscribe = {
       oc: { web: `https://${domain}/u`, mailto: null, oneClick: `https://${domain}/u` },
@@ -954,8 +970,9 @@ function generateSampleMailbox(box) {
         })[key]);
         const personal = kind === 'person' || kind === 'colleague' || kind === 'finance' || kind === 'receipt';
         messages.push({
-          id: `${box}-${messages.length}`, address, name, date, size, subject, snippet: SAMPLE_SNIPPETS[kind], kind, attachment, category: null,
-          unread: random() > readRate, inInbox: random() < (personal ? 0.45 : 0.88), starred: !!extra.starred && random() < extra.starred, unsubscribe,
+          id: `${box}-${messages.length}`, address, name, date, size, subject, snippet: SAMPLE_SNIPPETS[kind], kind, attachment,
+          category: spam ? null : kind === 'promo' ? 'CATEGORY_PROMOTIONS' : kind === 'social' ? 'CATEGORY_SOCIAL' : kind === 'list' ? 'CATEGORY_FORUMS' : kind === 'person' || kind === 'colleague' ? null : 'CATEGORY_UPDATES',
+          unread: random() > readRate, inInbox: spam ? false : random() < (personal ? 0.45 : 0.88), spam, starred: !!extra.starred && random() < extra.starred, unsubscribe,
         });
       }
     }
@@ -1083,14 +1100,17 @@ class Mailbox {
 /* ── Senders: messages grouped by who sent them ─────────────────────────── */
 
 const senderKeyOf = (message, groupBy) => groupBy === 'domain' && !PERSONAL_DOMAINS.has(message.domain) ? message.domain : message.address;
+const SUBJECT_PREFIX = /^\s*((re|fwd?|aw|sv)\s*:\s*)+/i;
+const cleanSubject = subject => (subject ?? '').replace(SUBJECT_PREFIX, '').replace(/\s+/g, ' ').trim();
+const subjectKey = subject => cleanSubject(subject).toLowerCase() || '(no subject)';
 
 function summarizeSenders(messages, groupBy) {
-  const senders = new Map(), thisMonth = monthIndex(Date.now());
+  const senders = new Map(), thisMonth = monthIndex(Date.now()), bySubject = groupBy === 'subject';
   for (const m of messages) {
-    const key = senderKeyOf(m, groupBy);
+    const key = bySubject ? subjectKey(m.subject) : senderKeyOf(m, groupBy);
     let s = senders.get(key);
     if (!s) {
-      s = { key, isDomain: key === m.domain, address: m.address, domain: m.domain, name: '', nameDate: 0, addresses: new Set(), messages: [], count: 0, unread: 0, bytes: 0, inInbox: 0, starred: 0, latest: 0, first: Infinity, monthly: new Array(12).fill(0), unsubscribeFrom: null, automatedCategories: 0 };
+      s = { key, isSubject: bySubject, isDomain: !bySubject && key === m.domain, address: bySubject ? '' : m.address, domain: bySubject ? '' : m.domain, name: '', nameDate: 0, addresses: new Set(), messages: [], count: 0, unread: 0, bytes: 0, inInbox: 0, starred: 0, latest: 0, first: Infinity, monthly: new Array(12).fill(0), unsubscribeFrom: null, automatedCategories: 0, categories: {}, spam: false };
       senders.set(key, s);
     }
     s.messages.push(m); s.addresses.add(m.address);
@@ -1098,9 +1118,15 @@ function summarizeSenders(messages, groupBy) {
     if (m.unread) s.unread++;
     if (m.inInbox) s.inInbox++;
     if (m.starred) s.starred++;
-    if (m.category && m.category !== 'CATEGORY_PERSONAL') s.automatedCategories++;
+    if (m.spam) s.spam = true;
+    if (m.category && m.category !== 'CATEGORY_PERSONAL') {
+      s.automatedCategories++;
+      s.categories[m.category] = (s.categories[m.category] ?? 0) + 1;
+    }
     s.latest = Math.max(s.latest, m.date); s.first = Math.min(s.first, m.date);
-    if (m.name && m.date > s.nameDate) { s.name = m.name; s.nameDate = m.date; }
+    if (bySubject) {
+      if (!s.name || m.date > s.nameDate) { s.name = cleanSubject(m.subject) || '(no subject)'; s.nameDate = m.date; }
+    } else if (m.name && m.date > s.nameDate) { s.name = m.name; s.nameDate = m.date; }
     if (m.unsubscribe && (!s.unsubscribeFrom || m.date > s.unsubscribeFrom.date)) s.unsubscribeFrom = m;
     const age = thisMonth - monthIndex(m.date);
     if (age >= 0 && age < 12) s.monthly[11 - age]++;
@@ -1113,9 +1139,19 @@ function finishSenders(senders, mailbox) {
     s.readRate = s.count ? s.read / s.count : 0;
     s.emailed = [...s.addresses].some(a => mailbox.emailed.has(a));
     // Someone you've written to, or a sender that looks like a person rather than a system.
-    s.isPerson = s.emailed || (!s.unsubscribeFrom && !s.isDomain && !AUTOMATED_LOCAL_PART.test(s.address.split('@')[0]) && s.automatedCategories < s.count / 2);
+    s.isPerson = !s.isSubject && !s.spam && (s.emailed || (!s.unsubscribeFrom && !s.isDomain && !AUTOMATED_LOCAL_PART.test(s.address.split('@')[0]) && s.automatedCategories < s.count / 2));
+    // Title groups have no single sender, so bulk views ask how much of the group looks automated.
+    if (s.isSubject) s.bulkMessages = s.messages.filter(m => !mailbox.emailed.has(m.address) && (!!m.spam || !!m.unsubscribe || AUTOMATED_LOCAL_PART.test(m.address.split('@')[0]) || (m.category && m.category !== 'CATEGORY_PERSONAL'))).length;
   }
   return senders;
+}
+/** What a scope dropdown value includes. Spam is never part of "All mail". */
+function scopeMatches(m, scope) {
+  if (scope === 'all') return !m.spam;
+  if (scope === 'inbox') return m.inInbox && !m.spam;
+  if (scope === 'spam') return !!m.spam;
+  if (scope === 'archive') return !m.inInbox && !m.spam;
+  return !m.spam && m.category === scope;
 }
 const derivedCache = new WeakMap();
 /** Senders for all mail, senders for mail older than a year, and the largest emails. Memoized. */
@@ -1123,7 +1159,7 @@ function deriveMailbox(mailbox, { groupBy, scope }) {
   const key = `${mailbox.version}|${groupBy}|${scope}`, cached = derivedCache.get(mailbox);
   if (cached?.key === key) return cached.value;
   const yearAgo = Date.now() - 365 * DAY;
-  const inScope = mailbox.live.filter(m => scope === 'all' || m.inInbox);
+  const inScope = mailbox.live.filter(m => scopeMatches(m, scope));
   const value = {
     senders: finishSenders(summarizeSenders(inScope, groupBy), mailbox),
     olderSenders: finishSenders(summarizeSenders(inScope.filter(m => m.date < yearAgo), groupBy), mailbox),
@@ -1141,7 +1177,9 @@ function preference(mailbox, kind, sender) {
   if (!sender.isDomain) return map[sender.domain] ?? null;
   return [...sender.addresses].map(a => map[a]).filter(Boolean).sort((a, b) => b.at - a.at)[0] ?? null;
 }
-const isProtected = (mb, s) => !!preference(mb, 'protected', s);
+const isProtected = (mb, s) => s.isSubject
+  ? [...s.addresses].some(a => mb.prefs.protected[a] || mb.prefs.protected[a.split('@')[1]])
+  : !!preference(mb, 'protected', s);
 const unsubscribedFrom = (mb, s) => preference(mb, 'unsubscribed', s);
 const blockedSender = (mb, s) => preference(mb, 'blocked', s);
 /** Emails that arrived more than two days after unsubscribing: the sender is ignoring it. */
@@ -1150,10 +1188,12 @@ function emailsAfterUnsubscribe(mb, s) {
   return u ? s.messages.filter(m => m.date > u.at + 2 * DAY).length : 0;
 }
 const senderName = s => s.isDomain ? s.key : (s.name || s.address);
-const senderDetail = s => s.isDomain ? (s.addresses.size > 1 ? `${s.addresses.size} addresses` : [...s.addresses][0]) : s.address;
+const senderDetail = s => s.isSubject ? plural(s.addresses.size, 'sender') : s.isDomain ? (s.addresses.size > 1 ? `${s.addresses.size} addresses` : [...s.addresses][0]) : s.address;
 const filterTargets = s => s.isDomain ? [s.key] : [...s.addresses];
 
 function senderStatus(mb, s) {
+  if (s.isSubject) return s.spam ? { text: 'In Spam' } : null;
+  if (s.spam) return { text: 'In Spam' };
   if (emailsAfterUnsubscribe(mb, s)) return { tone: 'warn', text: 'Still sending after unsubscribe' };
   if (blockedSender(mb, s)) return { icon: 'block', text: 'Blocked' };
   const u = unsubscribedFrom(mb, s);
@@ -1163,21 +1203,32 @@ function senderStatus(mb, s) {
   return null;
 }
 
+const CATEGORY_LABELS = { CATEGORY_PROMOTIONS: 'Promotions', CATEGORY_SOCIAL: 'Social', CATEGORY_FORUMS: 'Forums', CATEGORY_UPDATES: 'Updates' };
+/** The Gmail category that covers most of a sender's mail, when one clearly dominates. */
+function dominantCategory(s) {
+  let best = null;
+  for (const [category, count] of Object.entries(s.categories ?? {})) if (!best || count > best.count) best = { category, count };
+  return best && best.count >= 2 && best.count >= s.count / 2 ? CATEGORY_LABELS[best.category] ?? null : null;
+}
+
 /* ── Views ──────────────────────────────────────────────────────────────── */
 
 const VIEWS = [
   { id: 'all', label: 'All senders', icon: 'users', rows: d => [...d.senders.values()] },
   { id: 'subscriptions', label: 'Subscriptions', icon: 'news', rows: (d, mb) => [...d.senders.values()].filter(s => s.unsubscribeFrom && !isProtected(mb, s)),
-    description: 'Senders whose emails include an unsubscribe option.', empty: 'None of your senders include an unsubscribe option.' },
-  { id: 'unread', label: 'Rarely opened', icon: 'eyeOff', rows: (d, mb) => [...d.senders.values()].filter(s => s.count >= 8 && s.readRate <= 0.1 && !s.isPerson && !isProtected(mb, s)),
+    description: 'Mail that includes an unsubscribe option.', empty: 'None of your mail includes an unsubscribe option.' },
+  { id: 'bulk', label: 'Bulk mail', icon: 'megaphone', rows: (d, mb) => [...d.senders.values()].filter(s => !isProtected(mb, s) && (s.isSubject ? s.bulkMessages > 0 && s.bulkMessages >= s.count / 2 : !s.isPerson)),
+    description: 'Automated mail: an unsubscribe option, a no-reply style address, or mostly Promotions, Social or Forums in Gmail. Receipts and shipping notices can appear here too.',
+    empty: 'No bulk mail. Everything Sift has read looks like it came from a person.' },
+  { id: 'unread', label: 'Rarely opened', icon: 'eyeOff', rows: (d, mb) => [...d.senders.values()].filter(s => s.count >= 8 && s.readRate <= 0.1 && (s.isSubject ? s.bulkMessages >= s.count / 2 : !s.isPerson) && !isProtected(mb, s)),
     description: 'At least 8 emails, and you’ve read 10% or fewer. This relies on read status, so anything you skimmed in a list without opening counts as unread.',
-    empty: 'Nothing here. Every sender with 8 or more emails gets read at least now and then.' },
+    empty: 'Nothing here. Every group with 8 or more emails gets read at least now and then.' },
   { id: 'old', label: 'Older than a year', icon: 'clock', rows: d => [...d.olderSenders.values()], scoped: 'olderSenders',
     description: () => `Only mail received before ${fmt.date(Date.now() - 365 * DAY, true)}. Actions here leave newer mail alone.`, empty: 'No mail older than a year in what Sift has read.' },
   { id: 'largest', label: 'Largest emails', icon: 'hdd', messages: true, rows: d => d.largest,
     description: 'Emails over 1 MB, usually because of attachments. Deleting frees storage once Trash empties; archiving doesn’t.', empty: 'No emails over 1 MB.' },
   { id: 'protected', label: 'Protected', icon: 'shield', section: 'more', rows: (d, mb) => [...d.senders.values()].filter(s => isProtected(mb, s)),
-    description: 'Bulk actions skip these senders.', empty: 'Protect senders you never want bulk actions to touch. Select one and press P, or use Protect in its details.' },
+    description: 'Bulk actions skip protected mail.', empty: 'Protect senders you never want bulk actions to touch. Select one and press P, or use Protect in its details.' },
   { id: 'activity', label: 'Activity', icon: 'history', section: 'more', activity: true, rows: () => [] },
 ];
 const viewById = id => VIEWS.find(v => v.id === id);
@@ -1192,17 +1243,24 @@ const SORTS = {
   from: (a, b) => (a.name || a.address).localeCompare(b.name || b.address),
   date: (a, b) => a.date - b.date,
 };
-const DEFAULT_SORT = { all: ['count', -1], subscriptions: ['count', -1], unread: ['count', -1], old: ['count', -1], largest: ['bytes', -1], protected: ['name', 1] };
+const DEFAULT_SORT = { all: ['count', -1], subscriptions: ['count', -1], bulk: ['count', -1], unread: ['count', -1], old: ['count', -1], largest: ['bytes', -1], protected: ['name', 1] };
+/** Scope dropdown per provider. Gmail categories are labels, not folders, but behave like folders here. */
+const SCOPE_OPTIONS = {
+  gmail: [['all', 'All mail'], ['inbox', 'Inbox only'], ['CATEGORY_PROMOTIONS', 'Promotions'], ['CATEGORY_SOCIAL', 'Social'], ['CATEGORY_FORUMS', 'Forums'], ['CATEGORY_UPDATES', 'Updates'], ['archive', 'Archive'], ['spam', 'Spam']],
+  outlook: [['all', 'All mail'], ['inbox', 'Inbox only'], ['archive', 'Archive'], ['spam', 'Junk email']],
+  sample: [['all', 'All mail'], ['inbox', 'Inbox only'], ['CATEGORY_PROMOTIONS', 'Promotions'], ['CATEGORY_SOCIAL', 'Social'], ['CATEGORY_FORUMS', 'Forums'], ['CATEGORY_UPDATES', 'Updates'], ['archive', 'Archive'], ['spam', 'Spam']],
+};
+const scopeOptions = mailbox => SCOPE_OPTIONS[mailbox?.account.kind] ?? SCOPE_OPTIONS.gmail;
 const ASCENDING_FIRST = new Set(['name', 'subject', 'from']);
-const NO_FILTERS = { minCount: 0, minSize: 0, sizeUnit: 'MB' };
-const filtersActive = f => f.minCount > 0 || f.minSize > 0;
+const NO_FILTERS = { minCount: 0, minSize: 0, maxRead: 100, sizeUnit: 'MB' };
+const filtersActive = f => f.minCount > 0 || f.minSize > 0 || f.maxRead < 100;
 const filterBytes = f => (Number(f.minSize) || 0) * (f.sizeUnit === 'KB' ? KB : MB);
 
 function matchesQuery(row, query) {
-  const haystack = row.subject !== undefined
-    ? `${row.subject} ${row.address} ${row.name}`
-    : `${row.key} ${row.name} ${[...row.addresses].join(' ')}`;
-  return haystack.toLowerCase().includes(query);
+  if (row.subject !== undefined) return `${row.subject} ${row.address} ${row.name} ${row.snippet ?? ''}`.toLowerCase().includes(query);
+  // Sender search also covers subjects, so "invoice" or "sale" finds the sender. Built on first search only.
+  row.searchText ??= `${row.key} ${row.name} ${[...row.addresses].join(' ')} ${row.messages.map(m => m.subject ?? '').join('\n')}`.toLowerCase();
+  return row.searchText.includes(query);
 }
 
 /* ── App store (zustand) ────────────────────────────────────────────────── */
@@ -1243,14 +1301,15 @@ let rowsCache = { key: '', rows: [] };
 /** The rows of the current view, filtered and sorted. Shared by components and actions. */
 function selectRows(s = get()) {
   if (!s.mailbox) return [];
-  const key = [s.activeId, s.version, s.groupBy, s.scope, s.view, s.query, s.sort.key, s.sort.dir, s.filters.minCount, s.filters.minSize, s.filters.sizeUnit].join('|');
+  const key = [s.activeId, s.version, s.groupBy, s.scope, s.view, s.query, s.sort.key, s.sort.dir, s.filters.minCount, s.filters.minSize, s.filters.maxRead, s.filters.sizeUnit].join('|');
   if (rowsCache.key === key) return rowsCache.rows;
   const view = viewById(s.view), query = s.query.trim().toLowerCase();
   let rows = view.rows(derived(s), s.mailbox);
   if (query) rows = rows.filter(row => matchesQuery(row, query));
-  const minCount = Number(s.filters.minCount) || 0, minSize = filterBytes(s.filters);
+  const minCount = Number(s.filters.minCount) || 0, minSize = filterBytes(s.filters), maxRead = Number(s.filters.maxRead);
   if (minCount) rows = rows.filter(row => row.count === undefined || row.count >= minCount);
   if (minSize) rows = rows.filter(row => (row.bytes ?? row.size ?? 0) >= minSize);
+  if (maxRead < 100) rows = rows.filter(row => row.readRate === undefined || Math.round(row.readRate * 100) <= maxRead);
   const compare = SORTS[s.sort.key] ?? SORTS.count;
   rows = rows.slice().sort((a, b) => s.sort.dir * compare(a, b) || (a.subject === undefined ? SORTS.name(a, b) : 0));
   rowsCache = { key, rows };
@@ -1325,7 +1384,7 @@ async function withProgress(label, task) {
 
 /* ── Accounts & sign-in ─────────────────────────────────────────────────── */
 
-const clientId = kind => local.get(`clientId:${kind}`, '');
+const clientId = kind => ENV.clientId[kind] || local.get(`clientId:${kind}`, '');
 const tokenKey = account => `tokens:${account.id}`;
 
 function hasSession(account) {
@@ -1394,6 +1453,7 @@ async function completeSignIn() {
   return { accountId: id, since: pending.since };
 }
 function addSampleAccounts() {
+  if (!ENV.showSamples) return;
   const existing = new Set(get().accounts.map(a => a.id));
   const samples = Object.entries(SAMPLE_MAILBOXES).filter(([box]) => !existing.has(`sample:${box}`))
     .map(([box, { label, email }]) => ({ id: `sample:${box}`, kind: 'sample', box, label, email }));
@@ -1425,7 +1485,7 @@ async function openAccount(id, { since = null, rescan = false } = {}) {
   queryClient.clear();
   set({
     activeId: id, mailbox, provider, version: mailbox.version, banner: provider ? null : 'signed-out',
-    view: 'all', query: '', sort: { key: 'count', dir: -1 }, selection: new Set(), anchor: null, focus: null,
+    view: 'all', query: '', scope: 'all', sort: { key: 'count', dir: -1 }, selection: new Set(), anchor: null, focus: null,
     pane: null, paneSelection: new Set(), history: {}, dialog: null, menu: null, sidebarOpen: false, scan: { running: false },
   });
   if (reuse || !provider) {
@@ -1556,7 +1616,7 @@ async function loadSenderHistory(sender, signal) {
 
 /* ── Cleanup actions ────────────────────────────────────────────────────── */
 
-const describeSenders = senders => senders.length === 1 ? senderName(senders[0]) : plural(senders.length, 'sender');
+const describeSenders = senders => senders.length === 1 ? senderName(senders[0]) : plural(senders.length, senders[0]?.isSubject ? 'title' : 'sender');
 
 /** Adds an entry to the activity log. `undo` returns false if it couldn't be undone. */
 function record(text, undo) {
@@ -1731,9 +1791,10 @@ function requestAction(action, rows) {
     if (action === 'unread') return setRead(rows, false);
     return;
   }
+  if (rows[0].isSubject && ['unsubscribe', 'block', 'protect'].includes(action)) return notify('Switch to By sender or By domain for that action.');
   const skipped = rows.filter(s => isProtected(mailbox, s)), senders = rows.filter(s => !isProtected(mailbox, s));
   if (action === 'protect') return toggleProtection(rows);
-  if (!senders.length) return notify(rows.length === 1 ? `${senderName(rows[0])} is protected.` : 'All selected senders are protected.');
+  if (!senders.length) return notify(rows[0].isSubject ? 'This title includes a protected sender.' : rows.length === 1 ? `${senderName(rows[0])} is protected.` : 'All selected senders are protected.');
   if (action === 'read') return setRead(senders.flatMap(s => s.messages), true, senders);
   if (action === 'delete' || action === 'archive') {
     const messages = messagesFor(senders, { kind: action });
@@ -1820,6 +1881,7 @@ const ICONS = {
   users: '<circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c0-3.6 2.9-6 6.5-6s6.5 2.4 6.5 6M16 4.6a3.5 3.5 0 0 1 0 6.8M18.5 14.4c1.8.9 3 2.9 3 5.6"/>',
   user: '<circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 3.6-6.5 8-6.5s8 2.5 8 6.5"/>',
   news: '<rect x="4" y="4" width="16" height="16" rx="2"/><path d="M8 9h8M8 13h8M8 17h5"/>',
+  megaphone: '<path d="M3 11v2a1 1 0 0 0 1 1h2l6 4V6L6 10H4a1 1 0 0 0-1 1z"/><path d="M14 8.5a5 5 0 0 1 0 7M17 5.5a9 9 0 0 1 0 13"/>',
   eyeOff: '<path d="M3 3l18 18M10.6 6.1A9.5 9.5 0 0 1 12 6c5 0 9 6 9 6a16 16 0 0 1-2.9 3.5M6.6 6.6C4.3 8.1 3 12 3 12s4 6 9 6c1.5 0 2.9-.4 4.1-1.1M9.9 9.9a3 3 0 0 0 4.2 4.2"/>',
   clock: '<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/>',
   hdd: '<path d="M4 15l2.2-9h11.6L20 15v4a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1z"/><path d="M4 15h16M8 17.5h.01"/>',
@@ -2031,7 +2093,7 @@ function AccountSwitcher() {
   const account = accounts.find(a => a.id === activeId);
   if (!account) return null;
   const status = a => a.id === activeId ? (signedIn ? accountKindLabel(a) : `${accountKindLabel(a)}, signed out`) : hasSession(a) ? accountKindLabel(a) : `${accountKindLabel(a)}, signed out`;
-  const missingSamples = Object.keys(SAMPLE_MAILBOXES).some(box => !accounts.some(a => a.id === `sample:${box}`));
+  const missingSamples = ENV.showSamples && Object.keys(SAMPLE_MAILBOXES).some(box => !accounts.some(a => a.id === `sample:${box}`));
   const open = e => openMenu(e.currentTarget, [
     ...accounts.map(a => ({ label: accountName(a), detail: a.kind === 'sample' ? a.email : status(a), avatar: a.email, checked: a.id === activeId, onSelect: () => a.id !== activeId && openAccount(a.id) })),
     '-',
@@ -2142,7 +2204,7 @@ function Filters({ isMessages }) {
     return () => { document.removeEventListener('pointerdown', close); document.removeEventListener('keydown', onKey); };
   }, [open]);
   const update = patch => set({ filters: { ...filters, ...patch }, selection: new Set() });
-  const active = filtersActive(filters), count = (filters.minCount > 0) + (filters.minSize > 0);
+  const active = filtersActive(filters), count = (filters.minCount > 0) + (filters.minSize > 0) + (filters.maxRead < 100);
   return html`
     <span ref=${ref} className="relative inline-flex">
       <button type="button" aria-haspopup="dialog" aria-expanded=${open} onClick=${() => setOpen(!open)}
@@ -2157,6 +2219,14 @@ function Filters({ isMessages }) {
               <label htmlFor="filter-count" className="text-xs font-medium text-ink2">Minimum emails</label>
               <input id="filter-count" type="number" min="0" step="1" inputMode="numeric" placeholder="Any" value=${filters.minCount || ''}
                 onInput=${e => update({ minCount: Math.max(0, Math.floor(Number(e.target.value) || 0)) })} className=${numberField} />
+            </div>
+            <div className="flex flex-col gap-1">
+              <label htmlFor="filter-read" className="text-xs font-medium text-ink2">Maximum % read</label>
+              <input id="filter-read" type="number" min="0" max="100" step="5" inputMode="numeric" placeholder="Any" value=${filters.maxRead < 100 ? filters.maxRead : ''}
+                onInput=${e => {
+                  const value = e.target.value.trim();
+                  update({ maxRead: value === '' ? 100 : Math.min(100, Math.max(0, Math.floor(Number(value) || 0))) });
+                }} className=${numberField} />
             </div>`}
           <div className="flex flex-col gap-1">
             <label htmlFor="filter-size" className="text-xs font-medium text-ink2">Minimum size</label>
@@ -2167,7 +2237,7 @@ function Filters({ isMessages }) {
             </div>
           </div>
           <div className="flex items-center justify-between gap-2">
-            <span className="text-2xs text-ink3">${isMessages ? 'Email size' : 'Count per sender'}</span>
+            <span className="text-2xs text-ink3">${isMessages ? 'Email size' : 'Count and read rate per sender'}</span>
             <${Button} variant="ghost" size="sm" disabled=${!active} onClick=${() => update(NO_FILTERS)}>Clear<//>
           </div>
         </div>`}
@@ -2192,7 +2262,7 @@ function Header() {
   let summary;
   if (view.activity) summary = mailbox?.log.length ? plural(mailbox.log.length, 'action') : '';
   else if (view.messages) summary = `${plural(rows.length, 'email')}, ${fmt.bytes(rows.reduce((sum, m) => sum + m.size, 0))}`;
-  else summary = `${plural(rows.length, 'sender')}, ${plural(rows.reduce((sum, s) => sum + s.count, 0), 'email')}, ${fmt.bytes(rows.reduce((sum, s) => sum + s.bytes, 0))}`;
+  else summary = `${plural(rows.length, groupBy === 'subject' ? 'title' : 'sender')}, ${plural(rows.reduce((sum, s) => sum + s.count, 0), 'email')}, ${fmt.bytes(rows.reduce((sum, s) => sum + s.bytes, 0))}`;
   if (scanning && !view.activity) summary += ' so far';
   const description = typeof view.description === 'function' ? view.description() : view.description;
   return html`
@@ -2209,13 +2279,13 @@ function Header() {
         <div className="mt-4 flex flex-wrap items-center gap-2">
           <label className="relative min-w-[200px] max-w-sm flex-1 max-md:max-w-none max-md:basis-full">
             <span className="pointer-events-none absolute left-2.5 top-2.5 text-ink3"><${Icon} name="search" /></span>
-            <input id="search" type="search" value=${query} placeholder=${view.messages ? 'Search emails' : 'Search senders'} aria-label="Search" autoComplete="off" spellCheck="false"
+            <input id="search" type="search" value=${query} placeholder=${view.messages ? 'Search emails' : groupBy === 'subject' ? 'Search titles and senders' : 'Search senders and subjects'} aria-label="Search" autoComplete="off" spellCheck="false"
               onInput=${e => set({ query: e.target.value, selection: new Set() })}
               className="peer h-9 w-full rounded-md border border-linestrong bg-surface pl-8 pr-9 text-sm text-ink outline-none placeholder:text-ink3 focus:border-accent focus:ring-[3px] focus:ring-accent/20 [&::-webkit-search-cancel-button]:hidden" />
             <span className="pointer-events-none absolute right-2 top-2 peer-focus:hidden peer-[:not(:placeholder-shown)]:hidden max-md:hidden"><${Kbd}>/<//></span>
           </label>
-          <${Select} label="Which mail to include" value=${scope} onChange=${v => set({ scope: v })} options=${[['all', 'All mail'], ['inbox', 'Inbox only']]} />
-          ${!view.messages && html`<${Select} label="Group by" value=${groupBy} onChange=${v => { local.set('groupBy', v); set({ groupBy: v, selection: new Set(), pane: null }); }} options=${[['address', 'By sender'], ['domain', 'By domain']]} />`}
+          <${Select} label="Which mail to include" value=${scope} onChange=${v => set({ scope: v })} options=${scopeOptions(mailbox)} />
+          ${!view.messages && html`<${Select} label="Group by" value=${groupBy} onChange=${v => { local.set('groupBy', v); set({ groupBy: v, selection: new Set(), pane: null }); }} options=${[['address', 'By sender'], ['domain', 'By domain'], ['subject', 'By title']]} />`}
           <${Filters} isMessages=${view.messages} />
         </div>`}
     </header>`;
@@ -2304,12 +2374,12 @@ function SortHeader({ sortKey, children, align = 'end' }) {
   </button>`;
 }
 function TableHeader({ isMessages, layout, rows }) {
-  const selection = useStore(s => s.selection), sort = useStore(s => s.sort);
+  const selection = useStore(s => s.selection), sort = useStore(s => s.sort), groupBy = useStore(s => s.groupBy);
   const all = rows.length > 0 && selection.size === rows.length;
   const selectAll = html`<button className="group/check -ml-1.5 flex h-full items-center justify-center pl-1.5" aria-label=${all ? 'Clear selection' : 'Select all'} title=${`Select all (${MOD_KEY}+A)`}
     onClick=${() => set({ selection: all ? new Set() : new Set(rows.map(rowKey)) })}><${Checkbox} checked=${all} mixed=${selection.size > 0 && !all} /></button>`;
   if (layout.mode === 'compact') {
-    const options = isMessages ? [['bytes', 'Largest first'], ['date', 'Newest first']] : [['count', 'Most emails'], ['latest', 'Most recent'], ['readRate', 'Least read'], ['bytes', 'Largest'], ['name', 'Name']];
+    const options = isMessages ? [['bytes', 'Largest first'], ['date', 'Newest first']] : [['count', 'Most emails'], ['latest', 'Most recent'], ['readRate', 'Least read'], ['bytes', 'Largest'], ['name', groupBy === 'subject' ? 'Title' : 'Name']];
     return html`<div className="flex h-11 shrink-0 items-center gap-3 border-b border-line px-3 text-xs text-ink2">
       ${selectAll}<span className="flex-1">${selection.size ? `${fmt.n(selection.size)} selected` : ''}</span>
       <${Select} label="Sort" value=${sort.key} options=${options} className="[&_select]:h-8 [&_select]:border-transparent [&_select]:bg-transparent [&_select]:text-xs"
@@ -2322,7 +2392,7 @@ function TableHeader({ isMessages, layout, rows }) {
     ${isMessages
       ? html`<${Fragment}><${SortHeader} sortKey="subject" align="start">Email<//>${mode === 'full' && html`<${SortHeader} sortKey="from" align="start">From<//>`}<${SortHeader} sortKey="bytes">Size<//><${SortHeader} sortKey="date">Date<//><//>`
       : html`<${Fragment}>
-          <${SortHeader} sortKey="name" align="start">Sender<//><${SortHeader} sortKey="count">Emails<//>
+          <${SortHeader} sortKey="name" align="start">${groupBy === 'subject' ? 'Title' : 'Sender'}<//><${SortHeader} sortKey="count">Emails<//>
           ${mode === 'full' && html`<span className="justify-self-end whitespace-nowrap" title="Emails per month, oldest to newest">Last 12 months</span>`}
           ${(mode === 'full' || mode === 'medium') && html`<${Fragment}><${SortHeader} sortKey="readRate">Read<//><${SortHeader} sortKey="bytes">Size<//><//>`}
           <${SortHeader} sortKey="latest">Latest<//>
@@ -2354,13 +2424,13 @@ function MailTable() {
   if (!rows.length) return html`
     <div ref=${container} className="flex-1 px-6 py-12 max-md:px-4">
       <h2 className="text-base font-semibold text-ink">${query ? `No matches for “${query}”` : filtered ? 'No matches for your filters' : viewId === 'all' ? 'No mail yet' : 'Nothing here'}</h2>
-      <p className="mt-1.5 max-w-md text-sm text-ink2">${query ? 'Try a name, an address, or a domain.' : filtered ? 'Nothing here clears the bar. Loosen or clear the filters to see more.' : view.empty ?? 'Sift didn’t find any mail in the range it read.'}</p>
+      <p className="mt-1.5 max-w-md text-sm text-ink2">${query ? 'Try a sender, an address, or words from a subject.' : filtered ? 'Nothing here clears the bar. Loosen or clear the filters to see more.' : view.empty ?? 'Sift didn’t find any mail in the range it read.'}</p>
       ${(query || filtered) && html`<${Button} className="mt-4" onClick=${() => set({ query: '', filters: { ...NO_FILTERS }, selection: new Set() })}>${query && filtered ? 'Clear search and filters' : query ? 'Clear search' : 'Clear filters'}<//>`}
     </div>`;
   return html`
     <div ref=${container} className="flex min-h-0 flex-1 flex-col">
       <${TableHeader} isMessages=${isMessages} layout=${layout} rows=${rows} />
-      <div ref=${scroller} tabIndex="0" role="grid" aria-label=${isMessages ? 'Emails' : 'Senders'} aria-multiselectable="true" aria-rowcount=${rows.length}
+      <div ref=${scroller} tabIndex="0" role="grid" aria-label=${isMessages ? 'Emails' : groupBy === 'subject' ? 'Titles' : 'Senders'} aria-multiselectable="true" aria-rowcount=${rows.length}
         className="relative min-h-0 flex-1 overflow-auto overscroll-contain outline-none" ...${handlers}>
         <div className="relative" style=${{ height: virtualizer.getTotalSize() }}>
           ${virtualizer.getVirtualItems().map(item => {
@@ -2369,7 +2439,7 @@ function MailTable() {
             return isMessages
               ? html`<${Row} ...${props}><${MessageCells} message=${row} mode=${layout.mode} /><//>`
               : html`<${Row} ...${props}><${SenderCells} sender=${row} mode=${layout.mode} status=${senderStatus(mailbox, row)} protectedSender=${isProtected(mailbox, row)}
-                  canUnsubscribe=${!!row.unsubscribeFrom && !unsubscribedFrom(mailbox, row)} /><//>`;
+                  canUnsubscribe=${!row.isSubject && !!row.unsubscribeFrom && !unsubscribedFrom(mailbox, row)} /><//>`;
           })}
         </div>
       </div>
@@ -2386,6 +2456,7 @@ function SelectionBar() {
   const selected = rows.filter(r => selection.has(rowKey(r)));
   const emails = view.messages ? selected.length : selected.reduce((sum, s) => sum + s.count, 0);
   const allProtected = !view.messages && selected.every(s => isProtected(mailbox, s));
+  const subjects = !view.messages && selected.length > 0 && selected.every(s => s.isSubject);
   const act = action => () => requestAction(action, selectedRows());
   const barButton = (action, icon, label, tone) => html`
     <button key=${action} type="button" title=${label} onClick=${act(action)}
@@ -2399,13 +2470,13 @@ function SelectionBar() {
   return html`
     <div className="flex shrink-0 items-center gap-2 border-t border-line bg-surface px-4 py-2.5 max-md:gap-0 max-md:px-1 max-md:pb-[calc(6px+env(safe-area-inset-bottom))] max-md:pt-1.5">
       <span className="mr-2 whitespace-nowrap text-sm font-medium text-ink max-md:hidden">
-        ${plural(selected.length, view.messages ? 'email' : 'sender')} selected${!view.messages && html`<span className="font-normal text-ink2 max-[1100px]:hidden">, ${plural(emails, 'email')}</span>`}
+        ${plural(selected.length, view.messages ? 'email' : subjects ? 'title' : 'sender')} selected${!view.messages && html`<span className="font-normal text-ink2 max-[1100px]:hidden">, ${plural(emails, 'email')}</span>`}
       </span>
-      ${!view.messages && barButton('unsubscribe', 'unsubscribe', 'Unsubscribe')}
+      ${!view.messages && !subjects && barButton('unsubscribe', 'unsubscribe', 'Unsubscribe')}
       ${barButton('archive', 'archive', 'Archive')}
       ${barButton('delete', 'trash', 'Delete', 'text-danger')}
       ${barButton('read', 'read', 'Mark read')}
-      ${!view.messages && html`
+      ${!view.messages && !subjects && html`
         <button type="button" aria-haspopup="menu" aria-label="More actions" onClick=${more}
           className=${cx(buttonClass({ iconOnly: true }), 'max-md:h-12 max-md:w-auto max-md:flex-1 max-md:flex-col max-md:gap-1 max-md:border-transparent max-md:bg-transparent max-md:text-2xs')}>
           <${Icon} name="more" className="h-4 w-4 max-md:h-5 max-md:w-5" /><span className="hidden max-md:inline">More</span>
@@ -2520,17 +2591,18 @@ function SenderPane({ senderKey }) {
   useEffect(() => { if (!sender) set({ pane: null }); }, [!!sender]);
   if (!sender) return null;
 
-  const isProt = isProtected(mailbox, sender), unsubscribed = unsubscribedFrom(mailbox, sender), url = provider?.senderUrl(sender);
+  const isProt = isProtected(mailbox, sender), unsubscribed = unsubscribedFrom(mailbox, sender), url = !sender.isSubject && provider?.senderUrl(sender);
+  const category = dominantCategory(sender);
   const selected = messages.filter(m => selection.has(m.key)), allSelected = selected.length > 0 && selected.length === messages.length;
-  const suggestBlock = !isProt && !blockedSender(mailbox, sender) && !sender.isPerson && (!sender.unsubscribeFrom || emailsAfterUnsubscribe(mailbox, sender) > 0);
+  const suggestBlock = !sender.isSubject && !isProt && !blockedSender(mailbox, sender) && !sender.isPerson && (!sender.unsubscribeFrom || emailsAfterUnsubscribe(mailbox, sender) > 0);
   const more = e => openMenu(e.currentTarget, [
     { label: 'Mark all as read', icon: 'read', disabled: !sender.unread, onSelect: () => requestAction('read', [sender]) },
-    ...(!isProt && !blockedSender(mailbox, sender) && !suggestBlock ? [{ label: 'Block sender', icon: 'block', onSelect: () => requestAction('block', [sender]) }] : []),
-    { label: isProt ? 'Remove protection' : 'Protect sender', icon: 'shield', onSelect: () => requestAction('protect', [sender]) },
+    ...(!sender.isSubject && !isProt && !blockedSender(mailbox, sender) && !suggestBlock ? [{ label: 'Block sender', icon: 'block', onSelect: () => requestAction('block', [sender]) }] : []),
+    ...(!sender.isSubject ? [{ label: isProt ? 'Remove protection' : 'Protect sender', icon: 'shield', onSelect: () => requestAction('protect', [sender]) }] : []),
   ]);
   const fact = (term, value, detail) => html`<div><dt className="text-2xs text-ink3">${term}</dt><dd className="mt-0.5 font-medium text-ink">${value}${detail && html` <span className="font-normal text-ink3">${detail}</span>`}</dd></div>`;
 
-  return html`<${PaneFrame} label="Sender details" toolbar=${html`<${Fragment}>
+  return html`<${PaneFrame} label=${sender.isSubject ? 'Title details' : 'Sender details'} toolbar=${html`<${Fragment}>
       <${Button} variant="ghost" icon="close" label="Close (Esc)" onClick=${closePane} />
       <span className="flex-1" />
       ${url && html`<a href=${url} target="_blank" rel="noopener" className=${buttonClass({ variant: 'ghost' })}>Open in ${provider.label}<${Icon} name="external" /></a>`}
@@ -2540,7 +2612,7 @@ function SenderPane({ senderKey }) {
       <${Avatar} name=${senderName(sender)} seed=${sender.key} size=${44} />
       <div className="min-w-0">
         <h2 className="break-words text-lg font-bold leading-tight tracking-tight text-ink">${senderName(sender)}</h2>
-        <p className="mt-0.5 break-all text-[13px] text-ink2">${sender.isDomain ? [...sender.addresses].slice(0, 4).join(', ') + (sender.addresses.size > 4 ? ` and ${sender.addresses.size - 4} more` : '') : sender.address}</p>
+        <p className="mt-0.5 break-all text-[13px] text-ink2">${sender.isSubject ? plural(sender.addresses.size, 'sender') : sender.isDomain ? [...sender.addresses].slice(0, 4).join(', ') + (sender.addresses.size > 4 ? ` and ${sender.addresses.size - 4} more` : '') : sender.address}</p>
       </div>
     </div>
     <dl className="mx-5 mt-4 grid grid-cols-2 gap-x-4 gap-y-3 border-y border-linesoft py-3.5">
@@ -2549,13 +2621,13 @@ function SenderPane({ senderKey }) {
       ${fact('Size', fmt.bytes(sender.bytes))}
       ${fact(viewId === 'old' ? 'Oldest' : 'Sending since', fmt.month(sender.first))}
     </dl>
+    ${category && html`<p className="mx-5 mt-3 flex items-start gap-2 text-xs text-ink3"><${Icon} name="megaphone" className="mt-0.5 h-3.5 w-3.5" />Gmail files most of ${sender.isSubject ? 'this title’s' : 'this sender’s'} mail under ${category}.</p>`}
     <div className="flex flex-col gap-3 px-5 pt-4">
-      <${HistoryStatus} sender=${sender} />
-      <${UnsubscribeNote} mailbox=${mailbox} sender=${sender} />
-      ${isProt && html`<p className="flex items-start gap-2 text-sm text-ink2"><${Icon} name="shield" className="mt-0.5 h-4 w-4" />Protected. Bulk actions skip this sender, but you can still act on individual emails below.</p>`}
+      ${!sender.isSubject && html`<${Fragment}><${HistoryStatus} sender=${sender} /><${UnsubscribeNote} mailbox=${mailbox} sender=${sender} /><//>`}
+      ${isProt && html`<p className="flex items-start gap-2 text-sm text-ink2"><${Icon} name="shield" className="mt-0.5 h-4 w-4" />${sender.isSubject ? 'This title includes a protected sender, so bulk actions skip it.' : 'Protected. Bulk actions skip this sender, but you can still act on individual emails below.'}</p>`}
     </div>
     ${!isProt && html`<div className="flex flex-wrap gap-2 px-5 pt-4">
-      ${sender.unsubscribeFrom && !unsubscribed && html`<${Button} variant="primary" icon="unsubscribe" onClick=${() => requestAction('unsubscribe', [sender])}>Unsubscribe<//>`}
+      ${!sender.isSubject && sender.unsubscribeFrom && !unsubscribed && html`<${Button} variant="primary" icon="unsubscribe" onClick=${() => requestAction('unsubscribe', [sender])}>Unsubscribe<//>`}
       ${suggestBlock && html`<${Button} variant=${sender.unsubscribeFrom && !unsubscribed ? 'default' : 'primary'} icon="block" onClick=${() => requestAction('block', [sender])}>Block<//>`}
       <${Button} icon="archive" onClick=${() => requestAction('archive', [sender])}>Archive<span className="max-sm:hidden"> all</span><//>
       <${Button} variant="dangerOutline" icon="trash" onClick=${() => requestAction('delete', [sender])}>Delete<span className="max-sm:hidden"> all</span><//>
@@ -2732,9 +2804,9 @@ function RemoveDialog({ kind, senders, skipped, starred }) {
   const isDelete = kind === 'delete';
   const count = s => messagesFor(senders, { kind, scope: s, includeStarred: options.includeStarred }).length;
   const total = count(scope);
-  const canUnsubscribe = senders.filter(s => s.unsubscribeFrom && !unsubscribedFrom(mailbox, s)).length;
-  const canBlock = senders.some(s => !blockedSender(mailbox, s));
-  const emailed = senders.filter(s => s.emailed).length;
+  const canUnsubscribe = !senders[0]?.isSubject && senders.filter(s => s.unsubscribeFrom && !unsubscribedFrom(mailbox, s)).length;
+  const canBlock = !senders[0]?.isSubject && senders.some(s => !blockedSender(mailbox, s));
+  const emailed = senders[0]?.isSubject ? 0 : senders.filter(s => s.emailed).length;
   const confirm = async () => {
     if (options.unsubscribe) await unsubscribe(senders.filter(s => s.unsubscribeFrom));
     await removeMessages(kind, messagesFor(senders, { kind, scope, includeStarred: options.includeStarred }), senders);
@@ -2742,12 +2814,13 @@ function RemoveDialog({ kind, senders, skipped, starred }) {
     clearSelection();
   };
   const label = total ? `${isDelete ? 'Delete' : 'Archive'} ${plural(total, 'email')}` : options.unsubscribe ? 'Unsubscribe' : options.block ? 'Block' : isDelete ? 'Nothing to delete' : 'Nothing to archive';
+  const from = describeSenders(senders);
   return html`
-    <${Dialog} title=${`${isDelete ? 'Delete' : 'Archive'} email from ${describeSenders(senders)}?`} onConfirm=${confirm}
+    <${Dialog} title=${`${isDelete ? 'Delete' : 'Archive'} email from ${from}${from.endsWith('?') ? '' : '?'}`} onConfirm=${confirm}
       actions=${html`<${CancelButton} /><${ConfirmButton} variant=${isDelete ? 'danger' : 'primary'} disabled=${!total && !options.unsubscribe && !options.block}>${label}<//>`}>
       <fieldset className="-my-1">
         <legend className="sr-only">Which emails</legend>
-        ${[['all', 'All of them'], ['keepNewest3', 'All but the 3 newest from each sender'], ['olderThan90Days', 'Only emails older than 3 months']].map(([value, text]) => html`
+        ${[['all', 'All of them'], ['keepNewest3', senders[0]?.isSubject ? 'All but the 3 newest emails' : 'All but the 3 newest from each sender'], ['olderThan90Days', 'Only emails older than 3 months']].map(([value, text]) => html`
           <${Choice} key=${value} type="radio" name="scope" checked=${scope === value} onChange=${() => setScope(value)} detail=${fmt.n(count(value))}>${text}<//>`)}
       </fieldset>
       ${(starred > 0 || (isDelete && (canUnsubscribe || canBlock))) && html`
@@ -3017,7 +3090,7 @@ function WelcomeScreen() {
           <${Button} size="lg" onClick=${() => signIn('outlook', { since: sinceFrom(days) })}>Connect Outlook<//>
         </div>
         <label className="mt-4 flex items-center gap-2.5 text-sm text-ink2">Read mail from <${Select} label="How far back" value=${days} onChange=${setDays} options=${SINCE_OPTIONS} /></label>
-        <p className="mt-7 text-sm text-ink2">No account handy? <button className="font-medium text-accent underline underline-offset-[3px]" onClick=${addSampleAccounts}>Explore two sample mailboxes</button></p>
+        ${ENV.showSamples && html`<p className="mt-7 text-sm text-ink2">No account handy? <button className="font-medium text-accent underline underline-offset-[3px]" onClick=${addSampleAccounts}>Explore two sample mailboxes</button></p>`}
         <p className="mt-7 max-w-[50ch] text-[13px] leading-relaxed text-ink3">Sift asks to read and organize your mail and to create filters for senders you block. It never deletes anything permanently: deleted mail goes to Trash, where you can still recover it. You can add more accounts later and switch between them.</p>
       </div>
       <div className="max-lg:hidden"><${WelcomePreview} /></div>

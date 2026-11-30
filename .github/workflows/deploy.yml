@@ -1,0 +1,66 @@
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Syntax-check the inline module
+        run: |
+          python3 - <<'PY'
+          import re
+          src = open('sift.html').read()
+          m = re.search(r'<script type="module" data-keep>(.*?)</script>', src, re.S)
+          open('/tmp/sift-check.mjs', 'w').write(m.group(1))
+          PY
+          node --check /tmp/sift-check.mjs
+
+      - name: Write runtime config
+        env:
+          SIFT_ENV: prod
+          SIFT_SHOW_SAMPLES: 'false'
+          SIFT_GMAIL_CLIENT_ID: ${{ vars.SIFT_GMAIL_CLIENT_ID || secrets.SIFT_GMAIL_CLIENT_ID }}
+          SIFT_OUTLOOK_CLIENT_ID: ${{ vars.SIFT_OUTLOOK_CLIENT_ID || secrets.SIFT_OUTLOOK_CLIENT_ID }}
+        run: |
+          mkdir -p _site
+          cp sift.html _site/index.html
+          python3 - <<'PY'
+          import json, os
+          config = {
+              'env': os.environ.get('SIFT_ENV', 'prod'),
+              'showSamples': os.environ.get('SIFT_SHOW_SAMPLES', 'false').lower() == 'true',
+              'clientId': {
+                  'gmail': os.environ.get('SIFT_GMAIL_CLIENT_ID', '').strip(),
+                  'outlook': os.environ.get('SIFT_OUTLOOK_CLIENT_ID', '').strip(),
+              },
+          }
+          with open('_site/env.js', 'w') as f:
+              f.write('window.SIFT_ENV = ' + json.dumps(config, indent=2) + ';\n')
+          PY
+
+      - uses: actions/configure-pages@v5
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+      - id: deployment
+        uses: actions/deploy-pages@v4
