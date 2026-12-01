@@ -172,6 +172,9 @@ const ENV = (() => {
 const PRIVACY_URL = location.protocol === 'file:' || IN_FRAME
   ? 'https://foxchyatte.github.io/sift/privacy.html'
   : new URL('privacy.html', location.href).href;
+const TERMS_URL = location.protocol === 'file:' || IN_FRAME
+  ? 'https://foxchyatte.github.io/sift/terms.html'
+  : new URL('terms.html', location.href).href;
 
 const numberFormat = new Intl.NumberFormat();
 const fmt = {
@@ -2946,8 +2949,11 @@ function SettingsDialog() {
     <${Setting} title="Remote images in emails" hint="Loading them tells senders you opened the email.">
       <${Segmented} label="Remote images" value=${settings.remoteImages ? 'show' : 'ask'} onChange=${v => updateSettings({ remoteImages: v === 'show' })} options=${[['ask', 'Ask'], ['show', 'Always show']]} />
     <//>
-    <${Setting} title="Privacy" hint="How Sift handles your mail and what it stores in this browser.">
-      <a href=${PRIVACY_URL} target="_blank" rel="noopener" className=${buttonClass({ size: 'sm' })}>Read the policy<${Icon} name="external" className="h-3.5 w-3.5" /></a>
+    <${Setting} title="Privacy and terms" hint="How Sift handles your mail, and the terms you agree to when you use it.">
+      <div className="flex gap-1.5">
+        <a href=${PRIVACY_URL} target="_blank" rel="noopener" className=${buttonClass({ size: 'sm' })}>Privacy<${Icon} name="external" className="h-3.5 w-3.5" /></a>
+        <a href=${TERMS_URL} target="_blank" rel="noopener" className=${buttonClass({ size: 'sm' })}>Terms<${Icon} name="external" className="h-3.5 w-3.5" /></a>
+      </div>
     <//>
   <//>`;
 }
@@ -3098,7 +3104,7 @@ function WelcomeScreen() {
         <label className="mt-4 flex items-center gap-2.5 text-sm text-ink2">Read mail from <${Select} label="How far back" value=${days} onChange=${setDays} options=${SINCE_OPTIONS} /></label>
         ${ENV.showSamples && html`<p className="mt-7 text-sm text-ink2">No account handy? <button className="font-medium text-accent underline underline-offset-[3px]" onClick=${addSampleAccounts}>Explore two sample mailboxes</button></p>`}
         <p className="mt-7 max-w-[50ch] text-[13px] leading-relaxed text-ink3">Sift asks to read and organize your mail and to create filters for senders you block. It never deletes anything permanently: deleted mail goes to Trash, where you can still recover it. You can add more accounts later and switch between them.</p>
-        <p className="mt-3 text-xs text-ink3"><a href=${PRIVACY_URL} target="_blank" rel="noopener" className="underline underline-offset-[3px] hover:text-ink2">Privacy policy</a></p>
+        <p className="mt-3 text-xs text-ink3"><a href=${PRIVACY_URL} target="_blank" rel="noopener" className="underline underline-offset-[3px] hover:text-ink2">Privacy policy</a> · <a href=${TERMS_URL} target="_blank" rel="noopener" className="underline underline-offset-[3px] hover:text-ink2">Terms of service</a></p>
       </div>
       <div className="max-lg:hidden"><${WelcomePreview} /></div>
     </div>`;
