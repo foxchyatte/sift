@@ -112,10 +112,10 @@
       <h2>What Sift can access</h2>
       <p>When you connect Gmail or Outlook, Sift asks for permission to:</p>
       <ul>
-        <li><strong>Read your messages.</strong> Sender, subject, date, size, labels, read state, and unsubscribe headers, plus the full content of a message when you open it.</li>
+        <li><strong>Read your messages.</strong> Sender and recipients, subject, date, size, labels, read state, and unsubscribe headers, plus the full content of a message when you open it.</li>
         <li><strong>Organize mail the way you ask.</strong> Mark as read, archive, and move to Trash or Deleted Items. Sift never deletes anything permanently; deleted mail stays recoverable in Trash.</li>
-        <li><strong>Send unsubscribe requests.</strong> For senders that only accept email, Sift sends a short unsubscribe message from your address.</li>
-        <li><strong>Create filters for blocked senders</strong>, so their future mail skips your inbox.</li>
+        <li><strong>Send unsubscribe requests.</strong> One-click where the sender supports it, or a short unsubscribe email from your address when that is the only option.</li>
+        <li><strong>Create filters or rules for blocked senders</strong>, so their future mail skips your inbox.</li>
       </ul>
       <p>The specific permissions requested are <code>gmail.modify</code> and <code>gmail.settings.basic</code> for Gmail, and <code>User.Read</code>, <code>Mail.ReadWrite</code>, <code>Mail.Send</code>, <code>MailboxSettings.ReadWrite</code>, and <code>offline_access</code> for Microsoft accounts. Sift only touches accounts you connect, and you can revoke access at any time in your Google or Microsoft account settings.</p>
     </section>
@@ -146,6 +146,11 @@
     <section>
       <h2>Third-party services</h2>
       <p>Google and Microsoft provide mail access, and their own privacy policies govern what they collect when you sign in and when your browser calls their APIs. The content delivery services above only serve the page’s code and fonts. If you download Sift and run it yourself, the same requests to Google, Microsoft, and those CDNs still apply.</p>
+    </section>
+
+    <section>
+      <h2>Google user data</h2>
+      <p>Sift’s use of information received from Google APIs adheres to the <a href="https://developers.google.com/terms/api-services-user-data-policy" target="_blank" rel="noopener">Google API Services User Data Policy</a>, including the Limited Use requirements. Sift doesn’t use Google user data for advertising, profiling, or training models, and no one at Sift can read your mail — there is no server to read it from.</p>
     </section>
 
     <section>
